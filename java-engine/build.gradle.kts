@@ -117,6 +117,17 @@ tasks.named("jmhJar") {
     dependsOn(copyTestBinary)
 }
 
+tasks.named("compileJmhJava") {
+    dependsOn(copyTestBinary)
+}
+
+jmh {
+    // gc.alloc.rate.norm reports bytes allocated per @Benchmark invocation — this is
+    // what we use to confirm the buffer-pool / boxing optimisations are effective.
+    profilers.add("gc")
+    resultFormat.set("TEXT")
+}
+
 spotless {
     java {
         googleJavaFormat("1.17.0")

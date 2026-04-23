@@ -6,7 +6,6 @@ import java.lang.ref.Cleaner;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.time.Instant;
 import java.util.*;
 import java.util.stream.Stream;
@@ -16,6 +15,14 @@ import org.slf4j.LoggerFactory;
 public class UnleashEngine {
   private static final Logger LOGGER = LoggerFactory.getLogger(UnleashEngine.class);
   private static final Cleaner CLEANER = Cleaner.create();
+
+  private static final int BUILDER_INITIAL_CAPACITY = 1024;
+  private static final int BUILDER_POOL_MAX = 64;
+  private static final FlatBufferBuilderPool BUILDER_POOL =
+      new FlatBufferBuilderPool(BUILDER_INITIAL_CAPACITY, BUILDER_POOL_MAX);
+  private static final int[] EMPTY_OFFSETS = new int[0];
+  private static final String RUNTIME_HOSTNAME = resolveRuntimeHostname();
+
   private final NativeInterface nativeEngine;
   private final CustomStrategiesEvaluator customStrategiesEvaluator;
 
@@ -64,7 +71,7 @@ public class UnleashEngine {
     CLEANER.register(this, nativeEngine::freeEngine);
   }
 
-  private static String getRuntimeHostname() {
+  private static String resolveRuntimeHostname() {
     String hostname = System.getProperty("hostname");
     if (hostname == null) {
       try {
@@ -77,41 +84,68 @@ public class UnleashEngine {
   }
 
   private static int[] buildProperties(FlatBufferBuilder builder, Map<String, String> properties) {
-    List<Map.Entry<String, String>> entries = new ArrayList<>(properties.entrySet());
-    List<Integer> offsets = new ArrayList<>();
-    for (Map.Entry<String, String> entry : entries) {
+    if (properties == null || properties.isEmpty()) {
+      return EMPTY_OFFSETS;
+    }
+    int[] offsets = new int[properties.size()];
+    int count = 0;
+    for (Map.Entry<String, String> entry : properties.entrySet()) {
       if (entry.getValue() == null) {
         continue;
       }
       int keyOffset = builder.createString(entry.getKey());
       int valueOffset = builder.createString(entry.getValue());
-      int propOffset = PropertyEntry.createPropertyEntry(builder, keyOffset, valueOffset);
-      offsets.add(propOffset);
+      offsets[count++] = PropertyEntry.createPropertyEntry(builder, keyOffset, valueOffset);
     }
-    return offsets.stream().mapToInt(Integer::intValue).toArray();
+    if (count == offsets.length) {
+      return offsets;
+    }
+    if (count == 0) {
+      return EMPTY_OFFSETS;
+    }
+    int[] trimmed = new int[count];
+    System.arraycopy(offsets, 0, trimmed, 0, count);
+    return trimmed;
   }
 
   private static int[] buildCustomStrategyResults(
       FlatBufferBuilder builder, Map<String, Boolean> results) {
-    List<Map.Entry<String, Boolean>> entries = new ArrayList<>(results.entrySet());
-    List<Integer> offsets = new ArrayList<>();
-    for (Map.Entry<String, Boolean> entry : entries) {
-      if (entry.getValue() == null) {
+    if (results == null || results.isEmpty()) {
+      return EMPTY_OFFSETS;
+    }
+    int[] offsets = new int[results.size()];
+    int count = 0;
+    for (Map.Entry<String, Boolean> entry : results.entrySet()) {
+      Boolean value = entry.getValue();
+      if (value == null) {
         continue;
       }
       int keyOffset = builder.createString(entry.getKey());
-      int propOffset =
-          PropertyEntry.createPropertyEntry(builder, keyOffset, entry.getValue() ? 1 : 0);
-      offsets.add(propOffset);
+      offsets[count++] =
+          PropertyEntry.createPropertyEntry(builder, keyOffset, value ? 1 : 0);
     }
-    return offsets.stream().mapToInt(Integer::intValue).toArray();
+    if (count == offsets.length) {
+      return offsets;
+    }
+    if (count == 0) {
+      return EMPTY_OFFSETS;
+    }
+    int[] trimmed = new int[count];
+    System.arraycopy(offsets, 0, trimmed, 0, count);
+    return trimmed;
   }
 
+  /**
+   * Builds the FlatBuffer context message into the provided (pooled) {@link FlatBufferBuilder}
+   * and returns a {@link ByteBuffer} view of the finished message, ready to be handed straight to
+   * the native engine. The returned buffer aliases the builder's internal direct buffer — the
+   * builder must not be released back to the pool until the native call has returned.
+   */
   private static ByteBuffer buildMessage(
-      String toggleName, Context context, Map<String, Boolean> customStrategyResults) {
-    ByteBuffer buffer = ByteBuffer.allocateDirect(1024).order(ByteOrder.LITTLE_ENDIAN);
-    FlatBufferBuilder builder = new FlatBufferBuilder(buffer);
-
+      FlatBufferBuilder builder,
+      String toggleName,
+      Context context,
+      Map<String, Boolean> customStrategyResults) {
     int toggleNameOffset = builder.createString(toggleName);
 
     if (context != null) {
@@ -130,7 +164,7 @@ public class UnleashEngine {
       String currentTime =
           context.getCurrentTime() != null
               ? context.getCurrentTime()
-              : java.time.Instant.now().toString();
+              : Instant.now().toString();
       int currentTimeOffset = builder.createString(currentTime);
 
       int environmentOffset =
@@ -140,15 +174,17 @@ public class UnleashEngine {
       int[] customStrategyResultsOffsets =
           buildCustomStrategyResults(builder, customStrategyResults);
 
-      String runtimeHostname = getRuntimeHostname();
-      int runtimeHostnameOffset =
-          runtimeHostname != null
-              ? builder.createString(runtimeHostname)
-              : builder.createString(getRuntimeHostname());
+      int runtimeHostnameOffset = builder.createString(RUNTIME_HOSTNAME);
 
-      int propsVec = ContextMessage.createPropertiesVector(builder, propertyOffsets);
+      int propsVec =
+          propertyOffsets.length > 0
+              ? ContextMessage.createPropertiesVector(builder, propertyOffsets)
+              : 0;
       int customStrategyResultsVec =
-          ContextMessage.createCustomStrategiesResultsVector(builder, customStrategyResultsOffsets);
+          customStrategyResultsOffsets.length > 0
+              ? ContextMessage.createCustomStrategiesResultsVector(
+                  builder, customStrategyResultsOffsets)
+              : 0;
 
       ContextMessage.startContextMessage(builder);
 
@@ -157,15 +193,13 @@ public class UnleashEngine {
       if (appNameOffset != 0) ContextMessage.addAppName(builder, appNameOffset);
       if (environmentOffset != 0) ContextMessage.addEnvironment(builder, environmentOffset);
       if (remoteAddressOffset != 0) ContextMessage.addRemoteAddress(builder, remoteAddressOffset);
-      if (runtimeHostnameOffset != 0)
-        ContextMessage.addRuntimeHostname(builder, runtimeHostnameOffset);
+      ContextMessage.addRuntimeHostname(builder, runtimeHostnameOffset);
 
       ContextMessage.addCurrentTime(builder, currentTimeOffset);
-      if (propertyOffsets.length > 0) {
+      if (propsVec != 0) {
         ContextMessage.addProperties(builder, propsVec);
       }
-
-      if (customStrategyResultsOffsets.length > 0) {
+      if (customStrategyResultsVec != 0) {
         ContextMessage.addCustomStrategiesResults(builder, customStrategyResultsVec);
       }
     }
@@ -173,13 +207,16 @@ public class UnleashEngine {
 
     int ctx = ContextMessage.endContextMessage(builder);
     builder.finish(ctx);
-    // Exact-size byte array
-    byte[] arr = builder.sizedByteArray();
 
-    // Copy into direct, little-endian buffer for JNI
-    ByteBuffer direct = ByteBuffer.allocateDirect(arr.length).order(ByteOrder.LITTLE_ENDIAN);
-    direct.put(arr).flip(); // position=0, limit=len
-    return direct;
+    // The native FFI (see jni_bridge.rs) reads from `GetDirectBufferAddress(ctx)`, i.e. the
+    // buffer's base address, for `len` bytes. FlatBufferBuilder writes backwards, so the finished
+    // message sits at `[position()..limit())` instead of `[0..len)`. compact() memmoves it to
+    // offset 0 (in-place, no allocation), and flip() sets position=0, limit=len so that the
+    // builder's own buffer can be handed straight to JNI.
+    ByteBuffer data = builder.dataBuffer();
+    data.compact();
+    data.flip();
+    return data;
   }
 
   public void takeState(String clientFeatures) throws YggdrasilInvalidInputException {
@@ -207,9 +244,10 @@ public class UnleashEngine {
     if (toggleName == null) {
       return new FlatResponse<>(false, false);
     }
+    Map<String, Boolean> strategyResults = customStrategiesEvaluator.eval(toggleName, context);
+    FlatBufferBuilder builder = BUILDER_POOL.acquire();
     try {
-      Map<String, Boolean> strategyResults = customStrategiesEvaluator.eval(toggleName, context);
-      ByteBuffer contextBytes = buildMessage(toggleName, context, strategyResults);
+      ByteBuffer contextBytes = buildMessage(builder, toggleName, context, strategyResults);
       Response response = this.nativeEngine.checkEnabled(contextBytes);
 
       if (response.error() != null) {
@@ -225,6 +263,8 @@ public class UnleashEngine {
     } catch (RuntimeException e) {
       LOGGER.warn("Could not check if toggle is enabled: {}", e.getMessage(), e);
       return new FlatResponse<>(false, null);
+    } finally {
+      BUILDER_POOL.release(builder);
     }
   }
 
@@ -238,10 +278,10 @@ public class UnleashEngine {
    */
   public FlatResponse<VariantDef> getVariant(String toggleName, Context context)
       throws YggdrasilInvalidInputException {
+    Map<String, Boolean> strategyResults = customStrategiesEvaluator.eval(toggleName, context);
+    FlatBufferBuilder builder = BUILDER_POOL.acquire();
     try {
-      Map<String, Boolean> strategyResults = customStrategiesEvaluator.eval(toggleName, context);
-      ByteBuffer contextBytes = buildMessage(toggleName, context, strategyResults);
-
+      ByteBuffer contextBytes = buildMessage(builder, toggleName, context, strategyResults);
       Variant variant = this.nativeEngine.checkVariant(contextBytes);
       if (variant.name() != null) {
         Payload payload = null;
@@ -268,6 +308,8 @@ public class UnleashEngine {
     } catch (RuntimeException e) {
       LOGGER.warn("Could not get variant for toggle '{}': {}", toggleName, e.getMessage(), e);
       return new FlatResponse<>(false, null);
+    } finally {
+      BUILDER_POOL.release(builder);
     }
   }
 
